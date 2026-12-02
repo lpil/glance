@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v7.0.1 - 2026-12-02
 
 - Fixed the message after `as` in `echo`, `assert`, `let assert`, `todo` and
   `panic` being parsed as a full expression instead of a single expression unit.
