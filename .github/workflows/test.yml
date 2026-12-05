@@ -10,11 +10,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
         with:
-          otp-version: "27"
-          gleam-version: "1.10.0"
+          otp-version: "29"
+          gleam-version: "1.19.2"
           rebar3-version: "3"
       - run: gleam test
       - run: gleam format --check src test
