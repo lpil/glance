@@ -423,8 +423,7 @@ fn expect(
 ) -> Result(t, Error) {
   case tokens {
     [] -> Error(UnexpectedEndOfInput)
-    [#(token, position), ..tokens] if token == expected ->
-      next(position, tokens)
+    [#(token, position), ..tokens] if token == expected -> next(position, tokens)
     [#(other, position), ..] -> Error(UnexpectedToken(other, position))
   }
 }
@@ -1135,7 +1134,9 @@ fn binary_operator(token: Token) -> Result(BinaryOperator, Nil) {
   }
 }
 
-fn pop_binary_operator(tokens: Tokens) -> Result(#(BinaryOperator, Tokens), Nil) {
+fn pop_binary_operator(
+  tokens: Tokens,
+) -> Result(#(BinaryOperator, Tokens), Nil) {
   case tokens {
     [#(token, _), ..tokens] -> {
       use op <- result.map(binary_operator(token))
@@ -1498,7 +1499,9 @@ fn bit_array_size_loop(
   }
 }
 
-fn bit_array_size_unit(tokens: Tokens) -> Result(#(BitArraySize, Tokens), Error) {
+fn bit_array_size_unit(
+  tokens: Tokens,
+) -> Result(#(BitArraySize, Tokens), Error) {
   case tokens {
     [#(t.Name(name), P(start)), ..tokens] ->
       Ok(#(BitArraySizeVariable(span_from_string(start, name), name), tokens))
