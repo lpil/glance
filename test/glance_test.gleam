@@ -131,7 +131,7 @@ fn highlight_location(
           highlight_location(
             src,
             location,
-            position + string.byte_size(char),
+            position + string.code_unit_size(char),
             text <> char,
             underline,
             underline_used,

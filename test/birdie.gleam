@@ -1,28 +1,40 @@
 import argv
+import birdie/internal/analyser.{type Analyser}
+import birdie/internal/cli.{
+  type Command, Accept, CheckStale, DeleteStale, FullCommand, Help,
+  MissingSubcommand, Reject, Review, Stale, UnexpectedArgument, UnknownCommand,
+  UnknownOption, UnknownSubcommand, WithHelpOption,
+}
+import birdie/internal/diagnostic
 import birdie/internal/diff.{type DiffLine, DiffLine}
 import birdie/internal/project
-import birdie/internal/titles
-import edit_distance/levenshtein
+import birdie/internal/version
+import envoy
 import filepath
 import gleam/bool
-import gleam/erlang
 import gleam/int
 import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/order
 import gleam/result
+import gleam/set
 import gleam/string
+import gleam/uri
 import gleam_community/ansi
+import global_value
 import justin
 import rank
-import simplifile
+import simplifile.{Eexist, Enoent}
 import term_size
 
-const birdie_version = "1.2.7"
-
-const birdie_snapshots_folder = "birdie_snapshots"
+const birdie_version = "2.0.3"
 
 const hint_review_message = "run `gleam run -m birdie` to review the snapshots"
+
+const accepted_extension = "accepted"
+
+const new_extension = "new"
 
 type Error {
   SnapshotWithEmptyTitle
@@ -51,7 +63,38 @@ type Error {
 
   CannotFindProjectRoot(reason: simplifile.FileError)
 
-  CannotGetTitles(reason: titles.Error)
+  CannotCreateReferencedFile(file: String, reason: simplifile.FileError)
+
+  CannotReadReferencedFile(file: String, reason: simplifile.FileError)
+
+  CannotMarkSnapshotAsReferenced(reason: simplifile.FileError)
+
+  StaleSnapshotsFound(stale_snapshots: List(String))
+
+  CannotDeleteStaleSnapshot(reason: simplifile.FileError)
+
+  MissingReferencedFile
+
+  /// This happens when we try and list all the files inside the `test/`
+  /// directory and for some reason the operation fails.
+  CannotReadTestDirectory(reason: simplifile.FileError)
+
+  /// This happens when we're trying to read the content of a test file to then
+  /// analyse it, but the operation fails for some reason.
+  CannotReadTestFile(reason: simplifile.FileError, file: String)
+
+  CannotFigureOutProjectName(reason: simplifile.FileError)
+
+  /// This happens if there's any analysis error with the project modules.
+  AnalysisError(errors: List(analyser.Error))
+
+  /// This happens when it's not possible to move the legacy snapshot folder to
+  /// the new expected location under tests.
+  CannotMigrateBirdieSnapshotDirectory(
+    reason: simplifile.FileError,
+    from: String,
+    to: String,
+  )
 }
 
 // --- THE SNAPSHOT TYPE -------------------------------------------------------
@@ -61,10 +104,121 @@ type New
 type Accepted
 
 type Snapshot(status) {
-  Snapshot(title: String, content: String, info: Option(titles.TestInfo))
+  Snapshot(title: String, content: String, info: Option(SnapshotInfo))
+}
+
+type SnapshotInfo {
+  SnapshotInfo(
+    /// The path to the file where the snapshot is defined.
+    file: String,
+    /// The name of the function inside of which the snapshot test is defined.
+    /// For example:
+    ///
+    /// ```gleam
+    /// pub fn wibble_test() {
+    ///   //   ^^^^^^^^^^^ This!
+    ///   birdie.snap(...)
+    /// }
+    /// ```
+    test_function_name: String,
+  )
 }
 
 // --- SNAP --------------------------------------------------------------------
+
+/// Returns the path to the referenced file, initialising it to be empty only
+/// the first time this function is called.
+///
+fn global_referenced_file() -> Result(String, Error) {
+  use <- global_value.create_with_unique_name("birdie.referenced_file")
+  use referenced_file <- result.try(referenced_file_path())
+  case simplifile.create_file(referenced_file) {
+    Ok(_) -> Ok(referenced_file)
+    Error(Eexist) ->
+      simplifile.write("", to: referenced_file)
+      |> result.replace(referenced_file)
+      |> result.map_error(CannotCreateReferencedFile(
+        file: referenced_file,
+        reason: _,
+      ))
+
+    Error(reason) ->
+      Error(CannotCreateReferencedFile(file: referenced_file, reason:))
+  }
+}
+
+fn referenced_file_path() -> Result(String, Error) {
+  use name <- result.try(
+    project.name()
+    |> result.map_error(CannotFigureOutProjectName),
+  )
+  Ok(filepath.join(get_temp_directory(), name <> "_referenced.txt"))
+}
+
+fn get_temp_directory() -> String {
+  let temp = {
+    use <- result.lazy_or(envoy.get("TMPDIR"))
+    use <- result.lazy_or(envoy.get("TEMP"))
+    envoy.get("TMP")
+  }
+
+  case temp {
+    Ok(temp) -> temp
+    Error(_) ->
+      case is_windows() {
+        True -> "C:\\TMP"
+        False -> "/tmp"
+      }
+  }
+}
+
+@external(erlang, "birdie_ffi", "is_windows")
+@external(javascript, "./birdie_ffi.mjs", "is_windows")
+fn is_windows() -> Bool
+
+/// Finds the snapshots folder at the root of the project the command is run
+/// into. If it's not present the folder is created automatically.
+///
+fn snapshot_folder() -> Result(String, Error) {
+  use <- global_value.create_with_unique_name("birdie.snapshot_folder")
+
+  use snapshot_folder <- result.try(snapshot_folder_name())
+  use legacy_snapshot_folder <- result.try(legacy_snapshot_folder_name())
+
+  case simplifile.is_directory(snapshot_folder) {
+    Ok(True) -> Ok(snapshot_folder)
+    Ok(False) | Error(Enoent) ->
+      case simplifile.is_directory(legacy_snapshot_folder) {
+        Ok(True) -> Ok(legacy_snapshot_folder)
+        Ok(False) | Error(Enoent) ->
+          case simplifile.create_directory(snapshot_folder) {
+            Ok(_) -> Ok(snapshot_folder)
+            Error(error) -> Error(CannotCreateSnapshotsFolder(error))
+          }
+        Error(error) -> Error(CannotCreateSnapshotsFolder(error))
+      }
+    Error(error) -> Error(CannotCreateSnapshotsFolder(error))
+  }
+}
+
+fn snapshot_folder_name() -> Result(String, Error) {
+  use <- global_value.create_with_unique_name("birdie.snapshot_folder_name")
+  let result = result.map_error(project.find_root(), CannotFindProjectRoot)
+  use project_root <- result.try(result)
+
+  project_root
+  |> filepath.join("test")
+  |> filepath.join("birdie_snapshots")
+  |> Ok
+}
+
+/// This returns the name of the snapshot folder that was used before `1.6.0`.
+fn legacy_snapshot_folder_name() -> Result(String, Error) {
+  use <- global_value.create_with_unique_name("birdie.legacy_snapshot_folder")
+  let result = result.map_error(project.find_root(), CannotFindProjectRoot)
+  use project_root <- result.try(result)
+  Ok(filepath.join(project_root, "birdie_snapshots"))
+}
 
 /// Performs a snapshot test with the given title, saving the content to a new
 /// snapshot file. All your snapshots will be stored in a folder called
@@ -106,10 +260,13 @@ pub fn snap(content content: String, title title: String) -> Nil {
       panic as "Birdie snapshot test failed"
     }
 
-    Error(error) -> {
-      let panic_message = "Birdie snapshot test failed\n" <> explain(error)
-      panic as panic_message
-    }
+    Error(error) ->
+      panic as {
+        "Birdie snapshot test failed\n"
+        <> to_diagnostic(error)
+        |> list.map(diagnostic.to_string)
+        |> string.join(with: "\n\n")
+      }
   }
 }
 
@@ -124,7 +281,7 @@ fn do_snap(content: String, title: String) -> Result(Outcome, Error) {
 
   // We have to find the snapshot folder since the `gleam test` command might
   // be run from any subfolder we can't just assume we're in the project's root.
-  use folder <- result.try(find_snapshots_folder())
+  use folder <- result.try(snapshot_folder())
 
   // 🚨 When snapping with the `snap` function we don't try and get the test
   // info from the file it's defined in. That would require re-parsing the test
@@ -155,11 +312,33 @@ fn do_snap(content: String, title: String) -> Result(Outcome, Error) {
     // If there's a corresponding accepted snapshot we compare it with the new
     // one.
     Some(accepted) -> {
-      // If the new snapshot is the same as the old one then there's no need to
-      // save it in a `.new` file: we can just say they are the same.
-      use <- bool.guard(when: accepted.content == new.content, return: Ok(Same))
-      use _ <- result.try(save(new, to: new_snapshot_path))
-      Ok(Different(accepted, new))
+      // Whenever we find an existing accepted snapshot file, we record that it
+      // has been referenced in the current run. So we know it will not be
+      // stale!
+      use referenced_file <- result.try(global_referenced_file())
+      use _ <- result.try(
+        simplifile.append(
+          filepath.base_name(accepted_snapshot_path) <> "\n",
+          to: referenced_file,
+        )
+        |> result.map_error(CannotMarkSnapshotAsReferenced),
+      )
+
+      case accepted.content == new.content {
+        True -> {
+          // If the file is ok we make sure to delete any lingering `.new` file
+          // that might have been leftover from somewhere else.
+          let _ = simplifile.delete(new_snapshot_path)
+          Ok(Same)
+        }
+
+        False -> {
+          // If the new snapshot is the same as the old one then there's no need
+          // to save it in a `.new` file: we can just say they are the same.
+          use _ <- result.try(save(new, to: new_snapshot_path))
+          Ok(Different(accepted, new))
+        }
+      }
     }
   }
 }
@@ -201,16 +380,23 @@ fn split_n(
 
 fn deserialise(raw: String) -> Result(Snapshot(a), Nil) {
   case split_n(raw, 4, "\n") {
-    Ok(#(["---", "version: " <> _, "title: " <> title, "---"], content))
-    | Ok(#(["---\r", "version: " <> _, "title: " <> title, "---\r"], content)) ->
-      Ok(Snapshot(title: string.trim(title), content:, info: None))
+    Ok(#(["---", "version: " <> version, "title: " <> title, "---"], content))
+    | Ok(#(
+        ["---\r", "version: " <> version, "title: " <> title, "---\r"],
+        content,
+      )) ->
+      Ok(Snapshot(
+        title: unescape_title(title) |> string.trim,
+        content: trim_content(content, based_on: version),
+        info: None,
+      ))
 
     Ok(_) | Error(_) ->
       case split_n(raw, 6, "\n") {
         Ok(#(
           [
             "---",
-            "version: " <> _,
+            "version: " <> version,
             "title: " <> title,
             "file: " <> file,
             "test_name: " <> test_name,
@@ -221,7 +407,7 @@ fn deserialise(raw: String) -> Result(Snapshot(a), Nil) {
         | Ok(#(
             [
               "---\r",
-              "version: " <> _,
+              "version: " <> version,
               "title: " <> title,
               "file: " <> file,
               "test_name: " <> test_name,
@@ -230,15 +416,49 @@ fn deserialise(raw: String) -> Result(Snapshot(a), Nil) {
             content,
           )) ->
           Ok(Snapshot(
-            title: string.trim(title),
-            content:,
-            info: Some(titles.TestInfo(
+            title: unescape_title(title) |> string.trim,
+            content: trim_content(content, based_on: version),
+            info: Some(SnapshotInfo(
               file: string.trim(file),
-              test_name: string.trim(test_name),
+              test_function_name: string.trim(test_name),
             )),
           ))
+
         Ok(_) | Error(_) -> Error(Nil)
       }
+  }
+}
+
+fn unescape_title(title: String) -> String {
+  // All backslashes have been escaped as "\\\\"
+  string.split(title, on: "\\\\")
+  |> list.map(string.replace(in: _, each: "\\n", with: "\n"))
+  |> string.join(with: "\\")
+}
+
+fn escape_title(title: String) -> String {
+  // We escape newlines and backslash so that the title will be on a single line
+  // in the file once it's saved.
+  string.replace(title, each: "\n", with: "\\n")
+  |> string.replace(each: "\\", with: "\\\\")
+}
+
+/// Birdie started adding newlines to the end of files starting from `1.4.0`,
+/// so if we're reading a snapshot created from `1.4.0` onwards then we want to
+/// make sure to remove that newline!
+///
+fn trim_content(content: String, based_on version: String) -> String {
+  let assert Ok(version) = version.parse(version) as "corrupt birdie version"
+  case version.compare(version, version.new(1, 4, 0)) {
+    order.Gt | order.Eq -> trim_end_once(content, "\n")
+    order.Lt -> content
+  }
+}
+
+fn trim_end_once(string: String, substring: String) {
+  case string.ends_with(string, substring) {
+    True -> string.drop_end(string, string.length(substring))
+    False -> string
   }
 }
 
@@ -246,9 +466,9 @@ fn serialise(snapshot: Snapshot(New)) -> String {
   let Snapshot(title:, content:, info:) = snapshot
   let info_lines = case info {
     None -> []
-    Some(titles.TestInfo(file:, test_name:)) -> [
+    Some(SnapshotInfo(file:, test_function_name:)) -> [
       "file: " <> file,
-      "test_name: " <> test_name,
+      "test_name: " <> test_function_name,
     ]
   }
 
@@ -260,13 +480,16 @@ fn serialise(snapshot: Snapshot(New)) -> String {
       // easier to parse.
       // Is this the best course of action? Probably not.
       // Does this make my life a lot easier? Absolutely! 😁
-      "title: " <> string.replace(title, each: "\n", with: "\\n"),
+      "title: " <> escape_title(title),
     ],
     info_lines,
     ["---", content],
   ]
   |> list.flatten
   |> string.join(with: "\n")
+  // We always add a newline at the end of each snapshot to make sure they're
+  // valid files.
+  |> string.append("\n")
 }
 
 // --- FILE SYSTEM OPERATIONS --------------------------------------------------
@@ -301,7 +524,7 @@ fn read_accepted(source: String) -> Result(Option(Snapshot(Accepted)), Error) {
         Error(Nil) -> Error(CorruptedSnapshot(source))
       }
 
-    Error(simplifile.Enoent) -> Ok(None)
+    Error(Enoent) -> Ok(None)
     Error(reason) -> Error(CannotReadAcceptedSnapshot(reason:, source:))
   }
 }
@@ -333,44 +556,73 @@ fn list_new_snapshots(in folder: String) -> Result(List(String), Error) {
         case filepath.extension(file) {
           // Only keep the files with the ".new" extension and join their name
           // with the folder's path.
-          Ok("new") -> Ok(filepath.join(folder, file))
+          Ok(extension) if extension == new_extension ->
+            Ok(filepath.join(folder, file))
           _ -> Error(Nil)
         }
       })
   }
 }
 
-/// Finds the snapshots folder at the root of the project the command is run
-/// into. If it's not present the folder is created automatically.
+/// List all the accepted snapshots in a folder. Every file is automatically
+/// prepended with the folder so you get the full path of each file.
 ///
-fn find_snapshots_folder() -> Result(String, Error) {
-  let result = result.map_error(project.find_root(), CannotFindProjectRoot)
-  use project_root <- result.try(result)
-  let snapshots_folder = filepath.join(project_root, birdie_snapshots_folder)
-
-  case simplifile.create_directory(snapshots_folder) {
-    Ok(Nil) | Error(simplifile.Eexist) -> Ok(snapshots_folder)
-    Error(error) -> Error(CannotCreateSnapshotsFolder(error))
+fn list_accepted_snapshots(in folder: String) -> Result(List(String), Error) {
+  case simplifile.read_directory(folder) {
+    Error(reason) -> Error(CannotReadSnapshots(reason:, folder:))
+    Ok(files) ->
+      Ok({
+        use file <- list.filter_map(files)
+        case filepath.extension(file) {
+          // Only keep the files with the ".accepted" extension and join their
+          // name with the folder's path.
+          Ok(extension) if extension == accepted_extension ->
+            Ok(filepath.join(folder, file))
+          _ -> Error(Nil)
+        }
+      })
   }
 }
 
 fn accept_snapshot(
   new_snapshot_path: String,
-  titles: titles.Titles,
+  analyser: Analyser,
 ) -> Result(Nil, Error) {
   use snapshot <- result.try(read_new(new_snapshot_path))
   let Snapshot(title:, content:, info: _) = snapshot
   let accepted_snapshot_path = to_accepted_path(new_snapshot_path)
 
-  case titles.find(titles, title) {
+  // Once a snapshot is accepted we need to mark it as referenced. Otherwise
+  // running `gleam run -m birdie accept` (or `review`) followed by
+  // `gleam run -m stale check` would result in all those accepted snapshots
+  // being marked as stale!
+  use referenced_file <- result.try(referenced_file_path())
+  use _ <- result.try(case simplifile.is_file(referenced_file) {
+    Ok(_) -> Ok(Nil)
+    Error(_) ->
+      simplifile.create_file(referenced_file)
+      |> result.map_error(CannotCreateReferencedFile(
+        file: referenced_file,
+        reason: _,
+      ))
+  })
+  use _ <- result.try(
+    simplifile.append(
+      filepath.base_name(accepted_snapshot_path) <> "\n",
+      to: referenced_file,
+    )
+    |> result.map_error(CannotMarkSnapshotAsReferenced),
+  )
+
+  case get_info_for_snapshot(analyser, titled: title) {
     // We could find additional info about the test so we add it to the snapshot
     // before saving it! So we delete the `new` file and write an `accepted`
     // one with all the new info we found.
-    Ok(titles.Literal(info)) | Ok(titles.Prefix(info, _)) -> {
-      let delete_new_snapshot =
+    Ok(info) -> {
+      use _ <- result.try(
         simplifile.delete(new_snapshot_path)
-        |> result.map_error(CannotAcceptSnapshot(_, new_snapshot_path))
-      use _ <- result.try(delete_new_snapshot)
+        |> result.map_error(CannotAcceptSnapshot(_, new_snapshot_path)),
+      )
 
       Snapshot(title:, content:, info: Some(info))
       |> serialise
@@ -378,9 +630,11 @@ fn accept_snapshot(
       |> result.map_error(CannotAcceptSnapshot(_, accepted_snapshot_path))
     }
 
+    // If there's no snapshot with this title, or there's multiple ones (that's
+    // an error!) we don't have any way of linking additional information to
+    // this snapshot test.
+    // So we can just move the `new` snapshot to the `accepted` one.
     Error(_) ->
-      // Birdie couldn't find any additional info about the given test, so
-      // we can just move the `new` snapshot to the `accepted` one.
       simplifile.rename(new_snapshot_path, accepted_snapshot_path)
       |> result.map_error(CannotAcceptSnapshot(_, new_snapshot_path))
   }
@@ -410,7 +664,7 @@ fn file_name(title: String) -> String {
 /// Returns the path where a new snapshot should be saved.
 ///
 fn new_destination(snapshot: Snapshot(New), folder: String) -> String {
-  filepath.join(folder, file_name(snapshot.title)) <> ".new"
+  filepath.join(folder, file_name(snapshot.title)) <> "." <> new_extension
 }
 
 /// Turns a new snapshot path into the path of the corresponding accepted
@@ -418,117 +672,259 @@ fn new_destination(snapshot: Snapshot(New), folder: String) -> String {
 ///
 fn to_accepted_path(file: String) -> String {
   // This just replaces the `.new` extension with the `.accepted` one.
-  filepath.strip_extension(file) <> ".accepted"
+  filepath.strip_extension(file) <> "." <> accepted_extension
 }
 
 // --- PRETTY PRINTING ---------------------------------------------------------
 
-fn explain(error: Error) -> String {
-  let heading = fn(reason) { "[" <> ansi.bold(string.inspect(reason)) <> "] " }
-  let message = case error {
+fn to_diagnostic(error: Error) -> List(diagnostic.Diagnostic) {
+  // Produces a diagnostic with no label and an error level
+  let error_diagnostic = fn(title, text) {
+    [
+      diagnostic.Diagnostic(
+        level: diagnostic.Erro,
+        label: None,
+        hint: None,
+        title:,
+        text:,
+      ),
+    ]
+  }
+
+  case error {
     SnapshotWithEmptyTitle ->
-      "A snapshot cannot have the empty string as a title."
+      error_diagnostic(
+        "snapshot with empty title",
+        "A snapshot cannot have an empty title.",
+      )
 
     CannotCreateSnapshotsFolder(reason:) ->
-      heading(reason) <> "I couldn't create the snapshots folder."
+      error_diagnostic(
+        "cannot create snapshot folder",
+        "An unexpected error happened: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotReadAcceptedSnapshot(reason:, source:) ->
-      heading(reason)
-      <> "I couldn't read the accepted snapshot from "
-      <> ansi.italic("\"" <> source <> "\".")
+      error_diagnostic(
+        "cannot read accepted snapshot",
+        "An unexpected error happened trying to read "
+          <> ansi.italic("\"" <> source <> "\":")
+          <> " "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotReadNewSnapshot(reason:, source:) ->
-      heading(reason)
-      <> "I couldn't read the new snapshot from "
-      <> ansi.italic("\"" <> source <> "\".")
+      error_diagnostic(
+        "cannot read new snapshot",
+        "An unexpected error happened trying to read "
+          <> ansi.italic("\"" <> source <> "\": ")
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotSaveNewSnapshot(reason:, title:, destination:) ->
-      heading(reason)
-      <> "I couldn't save the snapshot "
-      <> ansi.italic("\"" <> title <> "\" ")
-      <> "to "
-      <> ansi.italic("\"" <> destination <> "\".")
+      error_diagnostic(
+        "cannot save new snapshot",
+        "An unexpected error happened trying to save "
+          <> ansi.italic("\"" <> title <> "\"")
+          <> " to "
+          <> ansi.italic("\"" <> destination <> "\": ")
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotReadSnapshots(reason:, folder: _) ->
-      heading(reason) <> "I couldn't read the snapshots folder's contents."
+      error_diagnostic(
+        "cannot read snapshots folder",
+        "An unexpected error happened trying to read the snapshots folder: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotRejectSnapshot(reason:, snapshot:) ->
-      heading(reason)
-      <> "I couldn't reject the snapshot "
-      <> ansi.italic("\"" <> snapshot <> "\".")
+      error_diagnostic(
+        "cannot reject snapshot",
+        "An unexpected error happened trying to reject "
+          <> ansi.italic("\"" <> snapshot <> "\": ")
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
     CannotAcceptSnapshot(reason:, snapshot:) ->
-      heading(reason)
-      <> "I couldn't accept the snapshot "
-      <> ansi.italic("\"" <> snapshot <> "\".")
+      error_diagnostic(
+        "cannot accept snapshot",
+        "An unexpected error happened trying to accept "
+          <> ansi.italic("\"" <> snapshot <> "\": ")
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
-    CannotReadUserInput -> "I couldn't read the user input."
+    CannotReadUserInput -> error_diagnostic("cannot read user input", "")
 
-    CorruptedSnapshot(source:) ->
-      "It looks like "
-      <> ansi.italic("\"" <> source <> "\"\n")
-      <> "is not a valid snapshot.\n"
-      <> "This might happen when someone modifies its content.\n"
-      <> "Try deleting the snapshot and recreating it."
+    CorruptedSnapshot(source:) -> [
+      diagnostic.Diagnostic(
+        level: diagnostic.Erro,
+        title: "corrupted snapshot",
+        label: None,
+        text: "It looks like "
+          <> ansi.italic("\"" <> source <> "\" ")
+          <> "is not a valid snapshot.\n"
+          <> "This might happen when someone modifies its content.",
+        hint: Some("try deleting the snapshot and recreating it."),
+      ),
+    ]
 
-    CannotFindProjectRoot(reason:)
-    | CannotGetTitles(titles.CannotFindProjectRoot(reason:)) ->
-      heading(reason)
-      <> "I couldn't locate the project's root where the snapshot's"
-      <> " folder should be."
+    CannotCreateReferencedFile(file:, reason: simplifile.Eacces) -> [
+      diagnostic.Diagnostic(
+        level: diagnostic.Erro,
+        title: "missing permission to create reference file",
+        label: None,
+        text: "I don't have the required permission to create the file used to track\n"
+          <> { "stale snapshots at: `" <> file <> "`.\n" }
+          <> "This usually happens when the current user doesn't have a write\n"
+          <> "permission for the system's temporary directory.",
+        hint: Some(
+          "you can set the $TEMP environment variable to make me use a\n"
+          <> "different directory to write the reference file in.",
+        ),
+      ),
+    ]
 
-    CannotGetTitles(titles.CannotReadTestDirectory(reason:)) ->
-      heading(reason) <> "I couldn't list the contents of the test folder."
+    CannotReadReferencedFile(file:, reason: simplifile.Eacces) -> [
+      diagnostic.Diagnostic(
+        level: diagnostic.Erro,
+        title: "missing permission to read reference file",
+        label: None,
+        text: "I don't have the required permission to read the file used to track\n"
+          <> { "stale snapshots at: `" <> file <> "`.\n" }
+          <> "This usually happens when the current user doesn't have a read\n"
+          <> "permission for the system's temporary directory.",
+        hint: Some(
+          "you can set the $TEMP environment variable to make me use a\n"
+          <> "different directory to write the reference file in.",
+        ),
+      ),
+    ]
 
-    CannotGetTitles(titles.CannotReadTestFile(reason:, file:)) ->
-      heading(reason)
-      <> "I couldn't read the test file "
-      <> ansi.italic("\"" <> file <> "\"\n")
+    CannotCreateReferencedFile(file: _, reason:) ->
+      error_diagnostic(
+        "cannot create reference file",
+        "An unexpected error happened trying to create the file used to track stale snapshot: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
-    CannotGetTitles(titles.DuplicateLiteralTitles(
-      title:,
-      one: titles.TestInfo(file: one_file, test_name: one_test_name),
-      other: titles.TestInfo(file: other_file, test_name: other_test_name),
-    )) -> {
-      let same_file = one_file == other_file
-      let same_function = one_test_name == other_test_name
-      let location = case same_file, same_function {
-        True, True ->
-          "Both tests are defined in:\n\n  "
-          <> ansi.italic(to_function_name(one_file, one_test_name))
-        _, _ ->
-          "One test is defined in:\n\n  "
-          <> ansi.italic(to_function_name(one_file, one_test_name))
-          <> "\n\nWhile the other is defined in:\n\n  "
-          <> ansi.italic(to_function_name(other_file, other_test_name))
-      }
+    CannotReadReferencedFile(file: _, reason:) ->
+      error_diagnostic(
+        "cannot read reference file",
+        "An unexpected error happened trying to read the file used to track stale snapshot: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
-      "It looks like there's some snapshot tests sharing the same title:
+    CannotMarkSnapshotAsReferenced(reason:) ->
+      error_diagnostic(
+        "cannot mark snapshot as referenced",
+        "An unexpected error happened trying to mark a snapshot as referenced: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
-  " <> ansi.italic("\"" <> title <> "\"") <> "
+    CannotFindProjectRoot(reason:) ->
+      error_diagnostic(
+        "cannot find project root",
+        "An unexpected error happened trying to locate the project's root: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
 
-Snapshot titles " <> ansi.bold("must be unique") <> " or you would run into strange diffs
-when reviewing them, try changing one of those.
-" <> location
+    MissingReferencedFile -> {
+      [
+        diagnostic.Diagnostic(
+          level: diagnostic.Erro,
+          title: "missing stale snapshot file",
+          label: None,
+          text: "I couldn't find any information about stale snapshots.",
+          hint: Some(
+            "remember you have to run `gleam test` first, so I can find any stale snapshot.",
+          ),
+        ),
+      ]
     }
 
-    CannotGetTitles(titles.OverlappingPrefixes(..)) ->
-      panic as "Prefixes are not implemented yet"
+    StaleSnapshotsFound(stale_snapshots:) -> {
+      let titles =
+        list.map(stale_snapshots, fn(snapshot) {
+          "  - " <> filepath.strip_extension(snapshot)
+        })
+        |> string.join(with: "\n")
 
-    CannotGetTitles(titles.PrefixOverlappingWithLiteralTitle(..)) ->
-      panic as "Prefixes are not implemented yet"
+      let text =
+        "I found the following stale snapshots:\n\n"
+        <> titles
+        <> "\n\n"
+        <> "These snapshots were not referenced by any snapshot test during the "
+        <> "last `gleam test`\n"
+
+      [
+        diagnostic.Diagnostic(
+          level: diagnostic.Erro,
+          title: "stale snapshot found",
+          label: None,
+          text:,
+          hint: Some("run `gleam run -m birdie stale delete` to delete them"),
+        ),
+      ]
+    }
+
+    CannotDeleteStaleSnapshot(reason:) ->
+      error_diagnostic(
+        "cannot delete stale snapshot",
+        "An unexpected error happened trying to delete a stale snapshot: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
+
+    CannotReadTestDirectory(reason:) ->
+      error_diagnostic(
+        "cannot read test directroy",
+        "An unexpected error happened trying to read the constents of the test directory: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
+
+    CannotFigureOutProjectName(reason:) ->
+      error_diagnostic(
+        "cannot figure out project's name",
+        "An unexpected error happened trying to figure out the project's name: "
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
+
+    CannotReadTestFile(reason:, file:) ->
+      error_diagnostic(
+        "cannot read test file",
+        "An unexpected error happened trying to read "
+          <> ansi.italic("\"" <> file <> "\": ")
+          <> simplifile.describe_error(reason)
+          <> ".",
+      )
+
+    CannotMigrateBirdieSnapshotDirectory(reason:, from:, to:) ->
+      error_diagnostic(
+        "cannot migrate snapshot directory",
+        "An unexpected error happened when trying to migrate\n"
+          <> ansi.italic("\"" <> from <> "\" to ")
+          <> ansi.italic("\"" <> to <> "\"\n")
+          <> "The error is: "
+          <> simplifile.describe_error(reason),
+      )
+
+    AnalysisError(errors) -> list.map(errors, analyser.error_to_diagnostic)
   }
-
-  message
-}
-
-fn to_function_name(file: String, function_name: String) -> String {
-  let module_name = case file {
-    "./test/" <> rest -> filepath.strip_extension(rest)
-    _ -> filepath.strip_extension(file)
-  }
-
-  module_name <> ".{" <> function_name <> "}"
 }
 
 type InfoLine {
@@ -546,10 +942,10 @@ fn snapshot_default_lines(snapshot: Snapshot(status)) -> List(InfoLine) {
   let Snapshot(title:, content: _, info:) = snapshot
   case info {
     None -> [InfoLineWithTitle(title, SplitWords, "title")]
-    Some(titles.TestInfo(file:, test_name:)) -> [
+    Some(SnapshotInfo(file:, test_function_name:)) -> [
       InfoLineWithTitle(title, SplitWords, "title"),
       InfoLineWithTitle(file, Truncate, "file"),
-      InfoLineWithTitle(test_name, Truncate, "name"),
+      InfoLineWithTitle(test_function_name, Truncate, "name"),
     ]
   }
 }
@@ -570,6 +966,7 @@ fn new_snapshot_box(
     "new snapshot",
     content,
     list.flatten([snapshot_default_lines(snapshot), additional_info_lines]),
+    fn(shared_line) { shared_line },
   )
 }
 
@@ -591,20 +988,52 @@ fn diff_snapshot_box(
       ],
     ]
       |> list.flatten,
+    fn(shared_line) { ansi.dim(shared_line) },
   )
+}
+
+fn regular_snapshot_box(
+  new: Snapshot(New),
+  additional_info_lines: List(InfoLine),
+) {
+  let Snapshot(title: _, content:, info: _) = new
+
+  let content =
+    string.split(content, on: "\n")
+    |> list.index_map(fn(line, i) {
+      DiffLine(number: i + 1, line:, kind: diff.Shared)
+    })
+
+  pretty_box(
+    "mismatched snapshots",
+    content,
+    [snapshot_default_lines(new), additional_info_lines]
+      |> list.flatten,
+    fn(shared_line) { shared_line },
+  )
+}
+
+fn count_digits(number: Int) -> Int {
+  count_digits_loop(int.absolute_value(number), 0)
+}
+
+fn count_digits_loop(number: Int, digits: Int) -> Int {
+  case number < 10 {
+    True -> 1 + digits
+    False -> count_digits_loop(number / 10, 1 + digits)
+  }
 }
 
 fn pretty_box(
   title: String,
   content_lines: List(DiffLine),
   info_lines: List(InfoLine),
+  // Determines how a shared diff line is to be displayed
+  shared_line_style: fn(String) -> String,
 ) -> String {
   let width = terminal_width()
-  let assert Ok(padding) = {
-    let lines_count = list.length(content_lines) + 1
-    use digits <- result.try(int.digits(lines_count, 10))
-    Ok(list.length(digits) * 2 + 5)
-  }
+  let lines_count = list.length(content_lines) + 1
+  let padding = count_digits(lines_count) * 2 + 5
 
   // Make the title line.
   let title_length = string.length(title)
@@ -618,7 +1047,7 @@ fn pretty_box(
 
   // Add numbers to the content's lines.
   let content =
-    list.map(content_lines, pretty_diff_line(_, padding))
+    list.map(content_lines, pretty_diff_line(_, padding, shared_line_style))
     |> string.join(with: "\n")
 
   // The open and closed delimiters for the box main content.
@@ -656,7 +1085,11 @@ fn pretty_info_line(line: InfoLine, width: Int) -> String {
   }
 }
 
-fn pretty_diff_line(diff_line: DiffLine, padding: Int) -> String {
+fn pretty_diff_line(
+  diff_line: DiffLine,
+  padding: Int,
+  shared_line_style: fn(String) -> String,
+) -> String {
   let DiffLine(number:, line:, kind:) = diff_line
 
   let #(pretty_number, pretty_line, separator) = case kind {
@@ -664,7 +1097,7 @@ fn pretty_diff_line(diff_line: DiffLine, padding: Int) -> String {
       int.to_string(number)
         |> string.pad_start(to: padding - 1, with: " ")
         |> ansi.dim,
-      ansi.dim(line),
+      shared_line_style(line),
       " │ ",
     )
 
@@ -742,22 +1175,6 @@ fn do_to_lines(
 
 // --- CLI COMMAND -------------------------------------------------------------
 
-type Command {
-  Review
-  AcceptAll
-  RejectAll
-  Help
-}
-
-fn command_to_string(command: Command) -> String {
-  case command {
-    Review -> "review"
-    AcceptAll -> "accept-all"
-    RejectAll -> "reject-all"
-    Help -> "help"
-  }
-}
-
 /// Reviews the snapshots in the project's folder.
 /// This function will behave differently depending on the command line
 /// arguments provided to the program.
@@ -772,77 +1189,208 @@ fn command_to_string(command: Command) -> String {
 /// > and checked with the vcs you're using.
 ///
 pub fn main() -> Nil {
-  let args = argv.load().arguments
-  case parse_command(args) {
+  parse_and_run(argv.load().arguments)
+}
+
+fn parse_and_run(args: List(String)) {
+  case cli.parse(args) {
     Ok(command) -> run_command(command)
-    Error(_) ->
-      case args {
-        [subcommand] ->
-          case closest_command(subcommand) {
-            Ok(command) -> suggest_run_command(subcommand, command)
-            Error(Nil) -> unexpected_subcommand(subcommand)
+
+    Error(UnknownOption(command:, option:)) -> {
+      cli.unknown_option_error(birdie_version, command, option)
+      |> io.println
+      exit(1)
+    }
+    Error(UnknownSubcommand(command:, subcommand:)) -> {
+      cli.unknown_subcommand_error(birdie_version, command, subcommand)
+      |> io.println
+      exit(1)
+    }
+    Error(MissingSubcommand(command:)) -> {
+      cli.missing_subcommand_error(birdie_version, command)
+      |> io.println
+      exit(1)
+    }
+    Error(UnexpectedArgument(command:, argument:)) -> {
+      cli.unexpected_argument_error(birdie_version, command, argument)
+      |> io.println
+      exit(1)
+    }
+    Error(UnknownCommand(command:)) ->
+      case cli.similar_command(to: command) {
+        Error(Nil) -> {
+          cli.unknown_command_error(command, True)
+          |> io.println
+          exit(1)
+        }
+
+        Ok(new_command) -> {
+          cli.unknown_command_error(command, False)
+          |> io.println
+
+          let prompt =
+            "I think you misspelled `"
+            <> new_command
+            <> "`, would you like me to run it instead?"
+
+          case ask_yes_or_no(prompt) {
+            No -> {
+              io.println("\n" <> cli.main_help_text())
+              exit(1)
+            }
+            Yes ->
+              replace_first(command, with: new_command, in: args)
+              |> parse_and_run
           }
-        subcommands -> more_than_one_command(subcommands)
+        }
       }
   }
 }
 
-fn parse_command(arguments: List(String)) {
-  case arguments {
-    [] | ["review"] -> Ok(Review)
-    ["accept-all"] | ["accept", "all"] -> Ok(AcceptAll)
-    ["reject-all"] | ["reject", "all"] -> Ok(RejectAll)
-    ["help"] -> Ok(Help)
-    _ -> Error(Nil)
+fn ask_yes_or_no(prompt: String) -> Answer {
+  case get_line(prompt <> " [Y/n] ") {
+    Error(_) -> No
+    Ok(line) ->
+      case string.lowercase(line) |> string.trim {
+        "yes" | "y" | "" -> Yes
+        _ -> No
+      }
   }
+}
+
+type Answer {
+  Yes
+  No
 }
 
 fn run_command(command: Command) -> Nil {
-  case command {
-    Review -> report_status(review())
-    AcceptAll -> report_status(accept_all())
-    RejectAll -> report_status(reject_all())
-    Help -> help()
-  }
-}
+  case migrate_from_old_directory() {
+    Error(diagnostic) -> report_status(Error(diagnostic))
+    Ok(_) -> {
+      case command {
+        Review -> report_status(review())
+        Accept -> report_status(accept_all())
+        Reject -> report_status(reject_all())
+        Stale(CheckStale) -> report_status(check_stale())
+        Stale(DeleteStale) -> report_status(delete_stale())
 
-fn suggest_run_command(invalid: String, command: Command) -> Nil {
-  let error_message =
-    ansi.bold("Error: ") <> "\"" <> invalid <> "\" isn't a valid subcommand."
+        Help ->
+          io.println(cli.help_text(
+            birdie_version,
+            for: Help,
+            explaining: FullCommand,
+          ))
 
-  io.println(ansi.red(error_message))
-  let msg =
-    "I think you misspelled `"
-    <> command_to_string(command)
-    <> "`, would you like me to run it instead? [Y/n] "
-
-  case erlang.get_line(msg) {
-    Error(_) -> Nil
-    Ok(line) ->
-      case string.lowercase(line) |> string.trim {
-        "yes" | "y" | "" -> run_command(command)
-        _ -> io.println("\n" <> help_text())
+        WithHelpOption(command:, explained:) ->
+          io.println(cli.help_text(
+            birdie_version,
+            for: command,
+            explaining: explained,
+          ))
       }
+    }
   }
 }
 
-fn closest_command(to string: String) -> Result(Command, Nil) {
-  let distance = fn(c) { command_to_string(c) |> levenshtein.distance(string) }
+fn migrate_from_old_directory() -> Result(Nil, Error) {
+  // We're not using the snapshot_folder function, because we don't want to
+  // create that directroy automatically if it doesn't exist!
+  use snapshot_folder <- result.try(snapshot_folder_name())
+  use legacy_snapshot_folder <- result.try(legacy_snapshot_folder_name())
+  case simplifile.is_directory(legacy_snapshot_folder) {
+    // If the legacy directory doesn't exist, or it's not a directory at all
+    // there's no need to do anything.
+    Error(simplifile.Enoent) -> Ok(Nil)
+    Ok(False) -> Ok(Nil)
 
-  [Review, AcceptAll, RejectAll, Help]
-  |> list.map(fn(command) { #(command, distance(command)) })
-  |> list.filter(keeping: fn(command) { command.1 <= 3 })
-  |> list.sort(fn(one, other) { int.compare(one.1, other.1) })
-  |> list.first
-  |> result.map(fn(pair) { pair.0 })
+    Error(reason) ->
+      Error(CannotReadSnapshots(reason:, folder: legacy_snapshot_folder))
+
+    Ok(True) -> {
+      diagnostic.Diagnostic(
+        level: diagnostic.Warn,
+        title: "moved snapshots directory",
+        label: None,
+        hint: None,
+        text: "Starting from 1.6 birdie is using the `test/birdie_snapshots` directory to
+store snapshot tests, so `birdie_snapshots` was moved there.",
+      )
+      |> diagnostic.to_string
+      |> string.append("\n")
+      |> io.println
+
+      simplifile.rename(legacy_snapshot_folder, snapshot_folder)
+      |> result.map_error(CannotMigrateBirdieSnapshotDirectory(
+        reason: _,
+        from: legacy_snapshot_folder,
+        to: snapshot_folder,
+      ))
+    }
+  }
 }
 
 fn review() -> Result(Nil, Error) {
-  use snapshots_folder <- result.try(find_snapshots_folder())
+  use snapshots_folder <- result.try(snapshot_folder())
+  use analyser <- result.try(analyse_test_directory())
+  use _ <- result.try(update_accepted_snapshots(snapshots_folder, analyser))
 
-  let get_titles = titles.from_test_directory()
-  use titles <- result.try(result.map_error(get_titles, CannotGetTitles))
+  // Before reviewing, we want to update the files of all the existing snapshots
+  // because they might have been moved to a different module, changing their
+  // source `file`.
+  use _ <- result.try(do_review(snapshots_folder, analyser))
+  Ok(Nil)
+}
 
+fn update_accepted_snapshots(
+  snapshots_folder: String,
+  analyser: Analyser,
+) -> Result(Nil, Error) {
+  use accepted_snapshots <- result.try(list_accepted_snapshots(snapshots_folder))
+  use accepted_snapshot <- list.try_each(accepted_snapshots)
+  use snapshot <- result.try(read_accepted(accepted_snapshot))
+  case snapshot {
+    None -> Ok(Nil)
+    Some(Snapshot(title:, content: _, info: existing_info) as snapshot) -> {
+      case get_info_for_snapshot(analyser, titled: title), existing_info {
+        Ok(new_info), Some(existing_info) if new_info != existing_info ->
+          Snapshot(..snapshot, info: Some(new_info))
+          |> serialise
+          |> simplifile.write(to: accepted_snapshot)
+          |> result.map_error(CannotAcceptSnapshot(_, accepted_snapshot))
+
+        Ok(info), None ->
+          Snapshot(..snapshot, info: Some(info))
+          |> serialise
+          |> simplifile.write(to: accepted_snapshot)
+          |> result.map_error(CannotAcceptSnapshot(_, accepted_snapshot))
+
+        _, _ -> Ok(Nil)
+      }
+    }
+  }
+}
+
+/// If there's a _single_ snapshot with the given title, this return information
+/// about it.
+/// If there's no snapshot, or there's multiple ones then that's an error! We
+/// can't reliably return information about because it's either missing, or
+/// there's multiple snapshots sharing the same title and it's impossible to
+/// know which one we're referring to.
+fn get_info_for_snapshot(
+  analyser: Analyser,
+  titled title: String,
+) -> Result(SnapshotInfo, Nil) {
+  case analyser.get_snapshot_tests(analyser, titled: title) {
+    [] | [_, _, ..] -> Error(Nil)
+    [#(uri, analyser.SnapshotTest(test_function_name:, ..))] ->
+      Ok(SnapshotInfo(file: uri.path, test_function_name:))
+  }
+}
+
+fn do_review(
+  snapshots_folder: String,
+  analyser: Analyser,
+) -> Result(Nil, Error) {
   use new_snapshots <- result.try(list_new_snapshots(in: snapshots_folder))
   case list.length(new_snapshots) {
     // If there's no snapshots to review, we're done!
@@ -852,7 +1400,7 @@ fn review() -> Result(Nil, Error) {
     }
     // If there's snapshots to review start the interactive session.
     n -> {
-      let result = do_review(new_snapshots, titles, 1, n)
+      let result = review_loop(new_snapshots, analyser, 1, n, ShowDiff)
       // Despite the review process ending well or with an error, we want to
       // clear the screen of any garbage before showing the error explanation
       // or the happy completion string.
@@ -869,11 +1417,13 @@ fn review() -> Result(Nil, Error) {
   }
 }
 
-fn do_review(
+/// Reviews all the new snapshots one by one.
+fn review_loop(
   new_snapshot_paths: List(String),
-  titles: titles.Titles,
+  analyser: Analyser,
   current: Int,
   out_of: Int,
+  mode: ReviewMode,
 ) -> Result(Nil, Error) {
   case new_snapshot_paths {
     [] -> Ok(Nil)
@@ -885,11 +1435,12 @@ fn do_review(
 
       // We need to add to the new test info about its location and the function
       // it's defined in.
-      let new_snapshot_info = case titles.find(titles, new_snapshot.title) {
-        Ok(titles.Prefix(info:, ..)) | Ok(titles.Literal(info:)) -> Some(info)
-        Error(_) -> None
-      }
-      let new_snapshot = Snapshot(..new_snapshot, info: new_snapshot_info)
+      let new_snapshot =
+        Snapshot(
+          ..new_snapshot,
+          info: get_info_for_snapshot(analyser, titled: new_snapshot.title)
+            |> option.from_result,
+        )
 
       let accepted_snapshot_path = to_accepted_path(new_snapshot_path)
       use accepted_snapshot <- result.try(read_accepted(accepted_snapshot_path))
@@ -902,24 +1453,49 @@ fn do_review(
 
       // If there's no accepted snapshot then we're just reviewing a new
       // snapshot. Otherwise we show a nice diff.
-      let box = case accepted_snapshot {
-        None -> new_snapshot_box(new_snapshot, [])
-        Some(accepted_snapshot) ->
+      let box = case accepted_snapshot, mode {
+        None, _ -> new_snapshot_box(new_snapshot, [])
+        Some(accepted_snapshot), ShowDiff ->
           diff_snapshot_box(accepted_snapshot, new_snapshot, [])
+        Some(_accepted_snapshot), HideDiff ->
+          regular_snapshot_box(new_snapshot, [])
       }
       io.println(progress <> "\n\n" <> box <> "\n")
 
       // We ask the user what to do with this snapshot.
-      use choice <- result.try(ask_choice())
-      use _ <- result.try(case choice {
-        AcceptSnapshot -> accept_snapshot(new_snapshot_path, titles)
-        RejectSnapshot -> reject_snapshot(new_snapshot_path)
-        SkipSnapshot -> Ok(Nil)
-      })
-
-      // Let's keep going with the remaining snapshots.
-      do_review(rest, titles, current + 1, out_of)
+      use choice <- result.try(ask_choice(mode))
+      case choice {
+        AcceptSnapshot -> {
+          use _ <- result.try(accept_snapshot(new_snapshot_path, analyser))
+          review_loop(rest, analyser, current + 1, out_of, mode)
+        }
+        RejectSnapshot -> {
+          use _ <- result.try(reject_snapshot(new_snapshot_path))
+          review_loop(rest, analyser, current + 1, out_of, mode)
+        }
+        SkipSnapshot -> {
+          review_loop(rest, analyser, current + 1, out_of, mode)
+        }
+        ToggleDiffView -> {
+          let mode = toggle_mode(mode)
+          review_loop(new_snapshot_paths, analyser, current, out_of, mode)
+        }
+      }
     }
+  }
+}
+
+/// Wether or not we should be showing a diff during the current review process.
+///
+type ReviewMode {
+  ShowDiff
+  HideDiff
+}
+
+fn toggle_mode(mode: ReviewMode) -> ReviewMode {
+  case mode {
+    ShowDiff -> HideDiff
+    HideDiff -> ShowDiff
   }
 }
 
@@ -929,37 +1505,56 @@ type ReviewChoice {
   AcceptSnapshot
   RejectSnapshot
   SkipSnapshot
+  ToggleDiffView
 }
 
 /// Asks the user to make a choice: it first prints a reminder of the options
 /// and waits for the user to choose one.
 /// Will prompt again if the choice is not amongst the possible options.
 ///
-fn ask_choice() -> Result(ReviewChoice, Error) {
+fn ask_choice(mode: ReviewMode) -> Result(ReviewChoice, Error) {
+  let diff_message = case mode {
+    HideDiff -> " show diff  "
+    ShowDiff -> " hide diff  "
+  }
+
   io.println(
-    ansi.bold(ansi.green("  a"))
-    <> " accept  "
-    <> ansi.dim("accept the new snapshot\n")
-    <> ansi.bold(ansi.red("  r"))
-    <> " reject  "
-    <> ansi.dim("reject the new snapshot\n")
-    <> ansi.bold(ansi.yellow("  s"))
-    <> " skip    "
-    <> ansi.dim("skip the snapshot for now\n"),
+    {
+      ansi.bold(ansi.green("  a"))
+      <> " accept     "
+      <> ansi.dim("accept the new snapshot\n")
+    }
+    <> {
+      ansi.bold(ansi.red("  r"))
+      <> " reject     "
+      <> ansi.dim("reject the new snapshot\n")
+    }
+    <> {
+      ansi.bold(ansi.yellow("  s"))
+      <> " skip       "
+      <> ansi.dim("skip the snapshot for now\n")
+    }
+    <> {
+      ansi.bold(ansi.cyan("  d"))
+      <> diff_message
+      <> ansi.dim("toggle snapshot diff\n")
+    },
   )
+
   // We clear the line of any possible garbage that might still be there from
   // a previous prompt of the same method.
   clear_line()
-  case result.map(erlang.get_line("> "), string.trim) {
+  case result.map(get_line("> "), string.trim) {
     Ok("a") -> Ok(AcceptSnapshot)
     Ok("r") -> Ok(RejectSnapshot)
     Ok("s") -> Ok(SkipSnapshot)
+    Ok("d") -> Ok(ToggleDiffView)
     // If the choice is not one of the proposed ones we move the cursor back to
     // the top of where it was and print everything once again, asking for a
     // valid option.
     Ok(_) -> {
-      cursor_up(5)
-      ask_choice()
+      cursor_up(6)
+      ask_choice(mode)
     }
     Error(_) -> Error(CannotReadUserInput)
   }
@@ -967,11 +1562,11 @@ fn ask_choice() -> Result(ReviewChoice, Error) {
 
 fn accept_all() -> Result(Nil, Error) {
   io.println("Looking for new snapshots...")
-  use snapshots_folder <- result.try(find_snapshots_folder())
+  use snapshots_folder <- result.try(snapshot_folder())
   use new_snapshots <- result.try(list_new_snapshots(in: snapshots_folder))
 
-  let get_titles = titles.from_test_directory()
-  use titles <- result.try(result.map_error(get_titles, CannotGetTitles))
+  use analyser <- result.try(analyse_test_directory())
+  use _ <- result.try(update_accepted_snapshots(snapshots_folder, analyser))
 
   case list.length(new_snapshots) {
     0 -> io.println("No new snapshots to accept.")
@@ -979,13 +1574,16 @@ fn accept_all() -> Result(Nil, Error) {
     n -> io.println("Accepting " <> int.to_string(n) <> " new snapshots.")
   }
 
-  list.try_each(new_snapshots, accept_snapshot(_, titles))
+  list.try_each(new_snapshots, accept_snapshot(_, analyser))
 }
 
 fn reject_all() -> Result(Nil, Error) {
   io.println("Looking for new snapshots...")
-  use snapshots_folder <- result.try(find_snapshots_folder())
+  use snapshots_folder <- result.try(snapshot_folder())
   use new_snapshots <- result.try(list_new_snapshots(in: snapshots_folder))
+
+  use analyser <- result.try(analyse_test_directory())
+  use _ <- result.try(update_accepted_snapshots(snapshots_folder, analyser))
 
   case list.length(new_snapshots) {
     0 -> io.println("No new snapshots to reject.")
@@ -996,45 +1594,131 @@ fn reject_all() -> Result(Nil, Error) {
   list.try_each(new_snapshots, reject_snapshot)
 }
 
-fn help() -> Nil {
-  let version = ansi.green("🐦‍⬛ birdie ") <> "v" <> birdie_version
-  io.println(version <> "\n\n" <> help_text())
+/// This finds the current Gleam project's test directory and analyses all the
+/// modules inside to find snapshot tests and information related to them.
+/// This could fail under different circumstances:
+/// - If the file system operations (like reading) fail, should technically
+///   never happen in a normal scenario
+/// - OR if the test directory contains snapshots with duplicate titles!
+///   This is something that could happen and we need to show a nice error
+///   message.
+fn analyse_test_directory() -> Result(Analyser, Error) {
+  use root <- result.try(
+    project.find_root()
+    |> result.map_error(CannotFindProjectRoot),
+  )
+  use files <- result.try(
+    filepath.join(root, "test")
+    |> simplifile.get_files
+    |> result.map_error(CannotReadTestDirectory),
+  )
+
+  use analyser <- result.try(
+    list.try_fold(over: files, from: analyser.new(), with: fn(analyser, file) {
+      // If the file is not a gleam file, we just keep going...
+      let is_gleam_file = filepath.extension(file) == Ok("gleam")
+      use <- bool.guard(when: !is_gleam_file, return: Ok(analyser))
+
+      //...otherwise we try and read its content and analyse it
+      use source <- result.try(
+        simplifile.read(file)
+        |> result.map_error(CannotReadTestFile(_, file)),
+      )
+      let path = filepath_to_uri(file)
+      Ok(analyser.analyse(analyser, analyser.Module(path:, source:)))
+    }),
+  )
+
+  // If we could successfully read all the modules, now we can check for errors.
+  // TODO)) What about warnings?
+  case analyser.errors(analyser) {
+    [] -> Ok(analyser)
+    [_, ..] as errors -> Error(AnalysisError(errors))
+  }
 }
 
-fn help_text() -> String {
-  ansi.yellow("USAGE:\n")
-  <> "  gleam run -m birdie [ <SUBCOMMAND> ]\n\n"
-  <> ansi.yellow("SUBCOMMANDS:\n")
-  <> ansi.green("  review       ")
-  <> "Review all new snapshots one by one\n"
-  <> ansi.green("  accept-all   ")
-  <> "Accept all new snapshots\n"
-  <> ansi.green("  reject-all   ")
-  <> "Reject all new snapshots\n"
-  <> ansi.green("  help         ")
-  <> "Show this help text\n"
+fn filepath_to_uri(path: String) -> uri.Uri {
+  uri.Uri(
+    scheme: Some("file"),
+    userinfo: None,
+    host: None,
+    port: None,
+    path:,
+    query: None,
+    fragment: None,
+  )
 }
 
-fn unexpected_subcommand(subcommand: String) -> Nil {
-  let error_message =
-    ansi.bold("Error: ") <> "\"" <> subcommand <> "\" isn't a valid subcommand."
+fn stale_snapshots_file_names() -> Result(List(String), Error) {
+  use snapshots_folder <- result.try(snapshot_folder())
+  use referenced_file <- result.try(referenced_file_path())
+  case simplifile.read(referenced_file) {
+    // If the file is not there we just give up. It means that we didn't run
+    // `gleam test` beforehand.
+    Error(Enoent) -> Error(MissingReferencedFile)
 
-  io.println(ansi.red(error_message) <> "\n\n" <> help_text())
+    // If the file cannot be read for any other reason we end up reporting the
+    // error.
+    Error(reason) ->
+      Error(CannotReadReferencedFile(file: referenced_file, reason:))
+
+    // Otherwise we can continue checking!
+    Ok(non_stale_snapshots) -> {
+      let existing_accepted_snapshots =
+        simplifile.get_files(in: snapshots_folder)
+        |> result.unwrap(or: [])
+        |> list.fold(from: set.new(), with: fn(files, file) {
+          case filepath.extension(file) == Ok(accepted_extension) {
+            True -> set.insert(files, filepath.base_name(file))
+            False -> files
+          }
+        })
+
+      let non_stale_snapshots = string.split(non_stale_snapshots, on: "\n")
+
+      existing_accepted_snapshots
+      |> set.drop(non_stale_snapshots)
+      |> set.to_list
+      |> Ok
+    }
+  }
 }
 
-fn more_than_one_command(subcommands: List(String)) -> Nil {
-  let error_message =
-    ansi.bold("Error: ")
-    <> "I can only run one subcommand at a time, but more than one were provided: "
-    <> string.join(list.map(subcommands, fn(s) { "\"" <> s <> "\"" }), ", ")
+fn check_stale() -> Result(Nil, Error) {
+  io.println("Checking stale snapshots...")
+  use stale_snapshots <- result.try(stale_snapshots_file_names())
+  case stale_snapshots {
+    [] -> Ok(Nil)
+    [_, ..] -> Error(StaleSnapshotsFound(stale_snapshots:))
+  }
+}
 
-  io.println(ansi.red(error_message) <> "\n\n" <> help_text())
+fn delete_stale() -> Result(Nil, Error) {
+  io.println("Checking stale snapshots...")
+  use snapshots_folder <- result.try(snapshot_folder())
+  use stale_snapshots <- result.try(stale_snapshots_file_names())
+
+  list.try_each(stale_snapshots, fn(stale_snapshot) {
+    filepath.join(snapshots_folder, stale_snapshot)
+    |> simplifile.delete
+  })
+  |> result.map_error(CannotDeleteStaleSnapshot(reason: _))
 }
 
 fn report_status(result: Result(Nil, Error)) -> Nil {
   case result {
-    Ok(Nil) -> io.println(ansi.green("🐦‍⬛ Done!"))
-    Error(error) -> io.println_error("❌ " <> explain(error))
+    Ok(Nil) -> {
+      io.println(ansi.green("🐦‍⬛ Done!"))
+      exit(0)
+    }
+    Error(error) -> {
+      to_diagnostic(error)
+      |> list.map(diagnostic.to_string)
+      |> string.join("\n\n")
+      |> io.println_error
+
+      exit(1)
+    }
   }
 }
 
@@ -1045,7 +1729,22 @@ fn terminal_width() -> Int {
   }
 }
 
-// --- FFI ---------------------------------------------------------------------
+// --- HELPERS -----------------------------------------------------------------
+
+/// Replaces the first occurrence of an element in the list with the given
+/// replacement.
+///
+fn replace_first(
+  in list: List(a),
+  item item: a,
+  with replacement: a,
+) -> List(a) {
+  case list {
+    [] -> []
+    [first, ..rest] if first == item -> [replacement, ..rest]
+    [first, ..rest] -> [first, ..replace_first(rest, item, replacement)]
+  }
+}
 
 /// Clear the screen.
 ///
@@ -1065,3 +1764,22 @@ fn cursor_up(n: Int) -> Nil {
 fn clear_line() -> Nil {
   io.print("\u{1b}[2K")
 }
+
+// --- FFI ---------------------------------------------------------------------
+
+@external(erlang, "erlang", "halt")
+@external(javascript, "./birdie_ffi.mjs", "halt")
+fn exit(status_code: Int) -> Nil
+
+/// Reads a line from standard input with the given prompt.
+///
+/// # Example
+///
+/// ```gleam
+/// get_line("Language: ")
+/// // > Language: <- Gleam
+/// // -> Ok("Gleam\n")
+/// ```
+@external(erlang, "birdie_ffi", "get_line")
+@external(javascript, "./birdie_ffi.mjs", "get_line")
+fn get_line(prompt prompt: String) -> Result(String, Nil)
